@@ -190,6 +190,36 @@ pub trait AudioSettingsHost {
     }
 }
 
+/// What the operating system's own accessibility settings say, as far as the platform reports
+/// them: `None` is a setting it does not report (or could not be read).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SystemSight {
+    /// A high-contrast mode or "increase contrast" is on.
+    pub high_contrast: Option<bool>,
+    /// How much larger the system draws its text (1.0 is as it comes).
+    pub text_scale: Option<f64>,
+    /// The window system already puts the text size in the window's own scale (X11 desktops that
+    /// turn it into the Xft DPI). The interface is then zoomed only by what the window's scale
+    /// does not carry, so the text size counts once.
+    pub text_scale_in_window: bool,
+    /// Animations are switched off, or "reduce motion" is on.
+    pub reduce_motion: Option<bool>,
+}
+
+/// The system's accessibility settings, supplied by hosts that can read them. Interface scale,
+/// high contrast and reduce motion follow them unless the user chose otherwise in Settings.
+pub trait SystemSettingsHost {
+    /// What the settings say now, when that differs from what was last answered (the first call
+    /// answers whatever is known). Called every frame: reading the system belongs elsewhere.
+    fn poll(&mut self) -> Option<SystemSight>;
+    /// The first reading is still on its way (not: it came, and found nothing). The workspace is
+    /// first drawn once it is in, so it is not first seen at a scale and contrast nobody chose;
+    /// a reader that stalls holds it back for a moment at most.
+    fn waiting(&self) -> bool {
+        false
+    }
+}
+
 /// Installed plugins' own editors, supplied by hosts that load plugins
 /// ([`loopcraft_engine::hosting`]). A copy is named by its handle ([`loopcraft_audio::hosted::Plugin::handle`]).
 pub trait PluginHost {
@@ -747,6 +777,14 @@ impl LoopcraftApp {
         self
     }
 
+    /// For hosts that can read the system's accessibility settings: interface scale, high contrast
+    /// and reduce motion follow them, from the first frame and whenever they change, unless the
+    /// user set them in Settings.
+    pub fn with_system_settings(mut self, host: Box<dyn SystemSettingsHost>) -> Self {
+        self.settings.attach_system(host);
+        self
+    }
+
     /// For hosts with MIDI input ports: the ones switched on in the settings play the selected
     /// channel, as the typing keyboard does.
     pub fn with_midi_input(mut self, host: Box<dyn midi::MidiInputHost>) -> Self {
@@ -767,6 +805,11 @@ impl LoopcraftApp {
         theme::install_fonts(ctx);
         theme::set(self.session.view.theme);
         theme::install(ctx);
+        // The interface scale is LoopCraft's (Settings, or the system's): egui's own zoom keys
+        // would change it behind the setting's back.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        // Interface scale, high contrast and reduce motion as known now, before the first pass.
+        settings::follow(&mut self, ctx, true);
         self.styled = true;
         self.fonts_ready = true;
         self
@@ -2732,6 +2775,15 @@ impl LoopcraftApp {
 
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
+        // preferences and the system's settings have them now. The workspace is first drawn once
+        // the system's first answer is in (or has been waited for a moment), and at the scale it
+        // brings: one that arrives in a pass takes from the next, which this pass was not
+        // measured for.
+        let rescaled = settings::follow(self, &ctx, false);
+        if settings::hold_workspace(self, &ctx, rescaled) {
+            return;
+        }
         self.record_pass();
         self.keyboards(&ctx);
         self.midi_output();

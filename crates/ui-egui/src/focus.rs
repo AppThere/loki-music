@@ -1083,6 +1083,8 @@ mod tests {
 
         // The settings: a tab that says it is the one shown, switches that say how they stand, a button to close.
         assert!(rig.h.get_by_role_and_label(Role::Button, "General").accesskit_node().toggled() == Some(Toggled::True));
+        // A drop-down is told by its name, with the choice it shows as its value.
+        assert_eq!(rig.h.get_by_role_and_label(Role::ComboBox, "Interface scale").value().as_deref(), Some("Follow system (100%)"));
         assert_eq!(toggled(&rig, Role::Switch, "High contrast"), Some(Toggled::False));
         click(&mut rig, Role::Switch, "High contrast");
         assert!(toggled(&rig, Role::Switch, "High contrast") == Some(Toggled::True) && t::high_contrast() && t::TEXT() == egui::Color32::WHITE);
@@ -1090,6 +1092,12 @@ mod tests {
         assert!(!t::eases() && rig.h.ctx.global_style().animation_time == 0.0);
         rig.run("options.set", json!({"high_contrast": false, "reduce_motion": false}));
         assert!(!t::high_contrast() && t::eases());
+        // Set, it no longer follows the system; told so, it does again.
+        assert_eq!(toggled(&rig, Role::Switch, "Follow system for high contrast"), Some(Toggled::False));
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
+        assert!(toggled(&rig, Role::Switch, "Follow system for high contrast") == Some(Toggled::True) && prefs::stored().high_contrast.is_none());
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
+        assert_eq!(prefs::stored().high_contrast, Some(false), "taken over as it stood");
         click(&mut rig, Role::Button, "Close");
         assert_eq!(rig.app().session.view.settings, None);
 

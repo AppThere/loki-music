@@ -1401,7 +1401,9 @@ impl LoopcraftApp {
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
-            let commands = COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, Bound::Command(c.id))));
+            // The piano roll grid's commands run from its own keys only (`piano`), while it has the keyboard.
+            let everywhere = COMMANDS.iter().filter(|c| !loopcraft_engine::gridkeys::on_grid(c.id));
+            let commands = everywhere.filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, Bound::Command(c.id))));
             let scripts = prefs::script_shortcuts().into_iter().filter_map(|(name, keys)| Some((control::parse_shortcut(&keys)?, Bound::Script(name))));
             let mut bound: Vec<_> = commands.chain(scripts).collect();
             // Most modifiers first: Ctrl+Shift+Z must win over Ctrl+Z.
@@ -1581,6 +1583,7 @@ impl LoopcraftApp {
     /// What the keyboards do this frame. A shortcut cell that is waiting for its combination
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
+        self.forget_said();
         if !settings::capture(self, ctx) {
             self.shortcuts(ctx);
             focus::keys(self, ctx);

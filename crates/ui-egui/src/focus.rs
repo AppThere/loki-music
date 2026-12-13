@@ -44,8 +44,9 @@
 //! A text field that is typed in keeps everything but the shortcuts with Ctrl. Escape (or a click
 //! anywhere else) lets go of the focus and gives Space and the rest back. Two things with the
 //! keyboard take more, and say so: an open menu takes the bare letters (they jump to its
-//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier) but
-//! leaves Space to the transport, since it has nothing to press.
+//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier; for
+//! the piano roll the arrows and the combinations of its grid commands, [`Focus::canvas_with`])
+//! but leaves Space to the transport, since it has nothing to press.
 //!
 //! What a screen reader hears is written into egui's AccessKit tree by `hit` ([`describe`]) and
 //! refined by the helpers and call sites that know more ([`crate::widgets::access`]). All of it
@@ -167,6 +168,14 @@ struct Entry {
 /// The keys a canvas with the keyboard takes, with whatever modifiers are held.
 pub const CANVAS_KEYS: [Key; 11] =
     [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Insert, Key::Delete, Key::Backspace, Key::Plus, Key::Equals, Key::Minus];
+/// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
+const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+
+/// Whether a key pressed with `held` is the combination `pattern` holds: Ctrl, Shift and Alt
+/// each as the combination has them (Ctrl is Cmd on macOS).
+pub fn same_held(pattern: Modifiers, held: Modifiers) -> bool {
+    (pattern.command, pattern.shift, pattern.alt) == (held.command, held.shift, held.alt)
+}
 
 /// The Tab stops whose last cell is remembered.
 const KEPT: usize = 64;
@@ -248,6 +257,10 @@ pub struct Focus {
     canvas: Option<Id>,
     canvas_next: Option<Id>,
     keys: Vec<(Modifiers, Key)>,
+    /// The combinations of the commands of the canvas that has the keyboard ([`Focus::canvas_with`]);
+    /// `None` for one that takes [`CANVAS_KEYS`] whatever is held with them.
+    canvas_takes: Option<Vec<egui::KeyboardShortcut>>,
+    canvas_takes_next: Option<Vec<egui::KeyboardShortcut>>,
 }
 
 fn popup() -> Id {
@@ -346,15 +359,21 @@ impl Focus {
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
         self.canvas = self.canvas_next.take().filter(|id| Some(*id) == at);
+        self.canvas_takes = self.canvas_takes_next.take();
         self.keys.clear();
         if let Some(entry) = self.entries_last.iter().copied().find(|entry| Some(entry.id) == in_menu) {
             self.menu_keys(ctx, entry);
         } else if self.canvas.is_some() {
-            // The keys of its cursor are the canvas's whatever is held with them: no shortcut gets them.
-            let keys = &mut self.keys;
+            // The keys of its cursor are the canvas's whatever is held with them, and so are the
+            // combinations of its commands: no shortcut gets them.
+            let (keys, takes) = (&mut self.keys, &self.canvas_takes);
+            let taken = |key: &Key, modifiers: &Modifiers| match takes {
+                None => CANVAS_KEYS.contains(key),
+                Some(takes) => ARROWS.contains(key) || takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+            };
             ctx.input_mut(|i| {
                 i.events.retain(|event| match event {
-                    Event::Key { key, pressed: true, modifiers, .. } if CANVAS_KEYS.contains(key) => {
+                    Event::Key { key, pressed: true, modifiers, .. } if taken(key, modifiers) => {
                         keys.push((*modifiers, *key));
                         false
                     }
@@ -707,6 +726,16 @@ impl Focus {
         std::mem::take(&mut self.keys)
     }
 
+    /// [`Self::canvas`] for a grid whose keys are commands that can be rebound: it takes the
+    /// arrows (whatever is held with them) and the combinations in `takes` exactly, and leaves
+    /// every other key to the shortcuts.
+    pub fn canvas_with(&mut self, ui: &Ui, resp: &Response, takes: Vec<egui::KeyboardShortcut>) -> Vec<(Modifiers, Key)> {
+        if self.at == Some(resp.id) {
+            self.canvas_takes_next = Some(takes);
+        }
+        self.canvas(ui, resp)
+    }
+
     /// Whether a canvas has the keyboard: Space is not its own, and plays.
     pub fn on_canvas(&self) -> bool {
         self.canvas.is_some()
@@ -927,12 +956,18 @@ pub fn beat_place(tick: u32, beat: u32, bar: u32) -> String {
 /// Where `tick` is and how long `len` ticks are, in the words of the grid: `bar 2 step 5, 2 steps`.
 pub fn place(tick: u32, len: u32, bar: u32) -> String {
     let (bar, step) = (bar.max(1), loopcraft_project::STEP);
-    let long = match len {
-        len if len % bar == 0 => format!("{} bars", len / bar),
-        len if len % step == 0 => format!("{} steps", len / step),
-        len => format!("{len} ticks"),
+    format!("bar {} step {}, {}", tick / bar + 1, tick % bar / step + 1, length(len, bar))
+}
+
+/// How long `len` ticks are, in the words of the grid: `2 bars`, `3 steps`, `5 ticks`.
+pub fn length(len: u32, bar: u32) -> String {
+    let (bar, step) = (bar.max(1), loopcraft_project::STEP);
+    let (count, unit) = match len {
+        len if len % bar == 0 => (len / bar, "bar"),
+        len if len % step == 0 => (len / step, "step"),
+        len => (len, "tick"),
     };
-    format!("bar {} step {}, {long}", tick / bar + 1, tick % bar / step + 1)
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -1070,12 +1105,12 @@ mod tests {
         // The editors are drawings: each says what is on it, and tells of what is in sight as items of a list.
         rig.run("view.pianoRoll", json!({"open": true}));
         rig.h.get_by_label("Piano roll, 1 notes of Kick in Pattern 1, 0 selected");
-        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 steps");
+        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step");
         rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
         rig.h.state_mut().dock.top_tab = crate::Panel::Playlist;
         rig.frames(3);
         rig.h.get_by_label_contains("Playlist, 1 clips on");
-        rig.h.get_by_role_and_label(Role::ListItem, "Pattern 1, track 2, bar 1 step 1, 1 bars");
+        rig.h.get_by_role_and_label(Role::ListItem, "Pattern 1, track 2, bar 1 step 1, 1 bar");
     }
 
     #[test]
@@ -1369,8 +1404,13 @@ mod tests {
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
     fn notes(rig: &Rig) -> Vec<(u32, u8, u32)> {
+        notes_of(rig, 0)
+    }
+
+    /// (start, key, len) of channel `channel`'s notes in the first pattern, in order.
+    fn notes_of(rig: &Rig, channel: usize) -> Vec<(u32, u8, u32)> {
         let project = &rig.app().session.project;
-        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
+        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[channel].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
         notes.sort_unstable();
         notes
     }
@@ -1439,6 +1479,174 @@ mod tests {
         assert_ne!(at(&rig), "piano.grid");
         press(&mut rig, none, Key::ArrowRight);
         assert_eq!(rig.app().piano.cursor, cursor);
+    }
+
+    #[test]
+    fn a_shift_range_after_a_written_note_was_moved_starts_where_the_cursor_is() {
+        let mut rig = rig();
+        let (none, shift, alt) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Written at step 1 and moved two steps right, over the note at step 2 and past it.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, alt, Key::ArrowRight);
+        press(&mut rig, alt, Key::ArrowRight);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS), (2 * TICKS, 60, 2 * TICKS)]);
+        // Shift+Right selects from where the cursor stands, not from where the note was written: Delete spares the note between.
+        press(&mut rig, shift, Key::ArrowRight);
+        assert_eq!(rig.app().piano.selected.len(), 1);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
+    fn a_shift_range_does_not_follow_the_cursor_to_another_channel() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"channel": 1, "start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // A range from step 1 to step 4 on the first channel.
+        for _ in 0..3 {
+            press(&mut rig, shift, Key::ArrowRight);
+        }
+        // On the next channel, Shift+Right selects from step 4 on, not back to step 1: Delete spares its note at step 2.
+        rig.run("channel.select", json!({"channel": 1}));
+        rig.frames(3);
+        press(&mut rig, shift, Key::ArrowRight);
+        assert!(rig.app().piano.selected.is_empty());
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes_of(&rig, 1), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
+    fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        let grid = |rig: &Rig| rig.h.get_by_label_contains("Piano roll,").value().unwrap_or_default();
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Two notes two steps long, a step apart, overlap: Delete takes the one just written and leaves the other.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS), (TICKS, 60, 2 * TICKS)]);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS)]);
+        // Where both sound, Enter selects the one the cursor stands at the head of, alone.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(
+            (rig.app().piano.selected.clone(), grid(&rig)),
+            (vec![1], "1 note selected. C5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
+        // Shortened to a step, it can go no shorter, and the grid says so instead of claiming a change.
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Note 1 step long."), "{}", grid(&rig));
+        let steps = rig.app().session.history().0.len();
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+        assert_eq!((notes(&rig), rig.app().session.history().0.len()), (vec![(0, 60, 2 * TICKS), (TICKS, 60, TICKS)], steps));
+        // Of two selected, only the one that changed is counted.
+        press(&mut rig, shift, Key::ArrowLeft);
+        assert_eq!(rig.app().piano.selected.len(), 2);
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("1 note shortened."), "{}", grid(&rig));
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+    }
+
+    #[test]
+    fn a_note_is_written_moved_resized_and_deleted_with_keys_alone_each_step_told_and_undone() {
+        let mut rig = rig();
+        let (none, alt, ctrl) = (Modifiers::NONE, Modifiers::ALT, Modifiers::COMMAND);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        let grid = |rig: &Rig| rig.h.get_by_label_contains("Piano roll,").value().unwrap_or_default();
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Insert writes a note at the cursor, and the grid says so with where it is.
+        press(&mut rig, none, Key::Insert);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(0, 60, 2 * TICKS)], "Note added. C5, bar 1 beat 1, on a note 2 steps long, 1 selected".into()));
+        // Alt and the arrows move it a step or a semitone, with Ctrl a bar or an octave; the cursor goes along.
+        press(&mut rig, alt, Key::ArrowRight);
+        press(&mut rig, alt, Key::ArrowUp);
+        assert_eq!(
+            (notes(&rig), grid(&rig)),
+            (vec![(TICKS, 61, 2 * TICKS)], "1 note moved. C#5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
+        press(&mut rig, alt | ctrl, Key::ArrowRight);
+        press(&mut rig, alt | ctrl, Key::ArrowDown);
+        assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(384 + TICKS, 49, 2 * TICKS)], (384 + TICKS, 49)));
+        // Past the edge of the grid it stays where it is, and says why.
+        for _ in 0..5 {
+            press(&mut rig, alt | ctrl, Key::ArrowDown);
+        }
+        assert!(grid(&rig).starts_with("Cannot move further. C#0"), "{}", grid(&rig));
+        assert_eq!(notes(&rig), [(384 + TICKS, 1, 2 * TICKS)]);
+        // = lengthens it a step, − shortens it.
+        press(&mut rig, none, Key::Equals);
+        press(&mut rig, none, Key::Equals);
+        press(&mut rig, none, Key::Minus);
+        assert_eq!(
+            (notes(&rig), grid(&rig)),
+            (vec![(384 + TICKS, 1, 3 * TICKS)], "Note 3 steps long. C#0, bar 2 beat 1 step 2, on a note 3 steps long, 1 selected".into())
+        );
+        // Every key was a step of its own to undo, by Ctrl+Z on the grid; what the key said goes with it.
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(384 + TICKS, 1, 4 * TICKS)], "C#0, bar 2 beat 1 step 2, on a note 4 steps long".into()));
+        // Moving the cursor away lets what was said go; Enter on the note selects it, Delete takes it away.
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(grid(&rig), "C#0, bar 2 beat 1 step 3, on a note 4 steps long");
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(
+            (rig.app().piano.selected.clone(), grid(&rig)),
+            (vec![0], "1 note selected. C#0, bar 2 beat 1 step 3, on a note 4 steps long, 1 selected".into())
+        );
+        // To another channel and back, the project untouched: the selection and what was said are gone for good.
+        let channel = rig.app().session.channel;
+        rig.run("channel.select", json!({"channel": channel + 1}));
+        rig.run("channel.select", json!({"channel": channel}));
+        assert_eq!((rig.app().piano.selected.clone(), grid(&rig)), (vec![], "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
+        press(&mut rig, none, Key::Delete);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![], "1 note deleted. C#0, bar 2 beat 1 step 3".into()));
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig).len(), grid(&rig)), (1, "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
+        // Rebound, Delete and Backspace leave the note alone, even with the pointer over the roll; D deletes.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes", "shortcut": "D"}));
+        rig.send("ui.move", json!({"id": "piano.grid"}));
+        press(&mut rig, none, Key::Enter);
+        press(&mut rig, none, Key::Delete);
+        press(&mut rig, none, Key::Backspace);
+        assert_eq!((notes(&rig).len(), rig.app().piano.selected.clone()), (1, vec![0]));
+        press(&mut rig, none, Key::D);
+        assert!(notes(&rig).is_empty());
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes"}));
+        press(&mut rig, none, Key::Delete);
+        assert!(grid(&rig).starts_with("No note here."));
+        // The keys can be rebound: N writes now, and Insert is left to nothing.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.addNote", "shortcut": "N"}));
+        press(&mut rig, none, Key::Insert);
+        assert!(notes(&rig).is_empty());
+        press(&mut rig, none, Key::N);
+        assert_eq!(notes(&rig), [(384 + 2 * TICKS, 1, 2 * TICKS)]);
+        // The grid's keys are its own: away from it, N does not write, and Alt+Right still goes to the next marker.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.addNote"}));
+        assert_eq!(prefs::shortcut_of("marker.next"), "Alt+Right");
+        // Tab is the keyboard's way off the grid: no grid command can have it, and it edits nothing on the way.
+        assert!(rig.h.state_mut().session.execute("options.shortcut", &json!({"command": "pianoRoll.deleteNotes", "shortcut": "Tab"})).is_err());
+        assert_eq!(prefs::shortcut_of("pianoRoll.deleteNotes"), "Delete");
+        let before = rig.app().session.project.clone();
+        press(&mut rig, none, Key::Tab);
+        assert!(at(&rig) != "piano.grid" && rig.app().session.project == before);
+        press(&mut rig, none, Key::Escape);
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(notes(&rig).len(), 1);
     }
 
     #[test]
